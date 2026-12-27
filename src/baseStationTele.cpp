@@ -16,8 +16,6 @@
 #include <ESPmDNS.h>
 #include <Preferences.h>
 #include <ArduinoOTA.h>
-#include <LittleFS.h>
-#include <esp_heap_caps.h>
 #include <esp_now.h>
 #ifdef RGB_LED_PIN
 #include <Adafruit_NeoPixel.h>
@@ -62,7 +60,6 @@
 #define SVIN_HISTORY_SIZE 600
 #define MAX_SATELLITES   64
 #define PROFILE_VERSION  2
-#define SESSION_HISTORY_SECONDS (12UL * 60UL * 60UL)
 
 HardwareSerial GPS_Serial(1);
 HardwareSerial Tele_Serial(2);
@@ -73,6 +70,9 @@ Preferences prefs;
 enum BaseState { ACQUIRING, SURVEY_IN, RELAY };
 static BaseState baseState = ACQUIRING;
 static bool gnssReady = false;
+static uint32_t gnssRetryCount = 0;
+static uint32_t gnssLastRetryDurationMs = 0;
+static int gnssMaxBufferedBytes = 0;
 static bool networkReady = false;
 static bool wifiAttempting = false;
 static uint32_t wifiAttemptStartedMs = 0;
@@ -166,6 +166,9 @@ static uint8_t baseFix = 0;
 static float baseHAcc = 0.0f;
 static float basePDOP = 0.0f;
 static bool qualityLive = false;
+static int32_t liveLatitude = 0, liveLongitude = 0, liveHeightMm = 0;
+static uint32_t liveHAccMm = 0, lastLivePositionMs = 0;
+static bool livePositionValid = false;
 static float svInHistory[SVIN_HISTORY_SIZE];
 static uint16_t svInHistIdx = 0;
 static uint16_t svInHistLen = 0;
@@ -235,84 +238,6 @@ static uint32_t espNowSendErrors = 0;
 static String gnssModule = "unknown";
 static String gnssFirmware = "unknown";
 static String gnssProtocol = "unknown";
-
-// One sample per second in PSRAM. This is intentionally volatile: reports can
-// be downloaded, but no runtime history is written to flash or to the F9P.
-struct SessionSample {
-    uint32_t uptimeSec;
-    uint32_t rtcmFrames;
-    uint32_t rtcmBytes;
-    uint32_t rtcmCrcErrors;
-    uint32_t surveySec;
-    float hAccM;
-    float pDop;
-    float surveyAccM;
-    float rtcmFps;
-    float rtcmBytesPerSec;
-    int8_t wifiRssi;
-    uint8_t state;
-    uint8_t fix;
-    uint8_t satellites;
-};
-
-static SessionSample *sessionHistory = nullptr;
-static uint32_t sessionCapacity = 0;
-static uint32_t sessionCount = 0;
-static uint32_t sessionWriteIdx = 0;
-static uint32_t lastSessionSampleMs = 0;
-
-static void beginSessionHistory() {
-    if (!psramFound()) {
-        Serial.println(F("[REPORT] PSRAM unavailable; session history disabled"));
-        return;
-    }
-    sessionCapacity = SESSION_HISTORY_SECONDS;
-    size_t bytes = (size_t)sessionCapacity * sizeof(SessionSample);
-    sessionHistory = static_cast<SessionSample *>(
-        heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!sessionHistory) {
-        sessionCapacity = 0;
-        Serial.println(F("[REPORT] PSRAM allocation failed; session history disabled"));
-        return;
-    }
-    Serial.printf("[REPORT] PSRAM history: %u samples, %u bytes (12 hours @ 1 Hz)\n",
-                  sessionCapacity, (unsigned)bytes);
-}
-
-static void recordSessionSample() {
-    if (!sessionHistory) return;
-    uint32_t now = millis();
-    if (now - lastSessionSampleMs < 1000) return;
-    lastSessionSampleMs = now;
-
-    SessionSample &s = sessionHistory[sessionWriteIdx];
-    s.uptimeSec = now / 1000;
-    s.rtcmFrames = rtcmFramesSent;
-    s.rtcmBytes = rtcmBytesSent;
-    s.rtcmCrcErrors = rtcmCrcErrors;
-    s.surveySec = svInTime;
-    s.hAccM = baseHAcc;
-    s.pDop = basePDOP;
-    s.surveyAccM = svInAcc;
-    s.rtcmFps = rtcmFramesPerSec;
-    s.rtcmBytesPerSec = rtcmBytesPerSec;
-    s.wifiRssi = WiFi.status() == WL_CONNECTED ? (int8_t)constrain(WiFi.RSSI(), -127, 0) : -127;
-    s.state = (uint8_t)baseState;
-    s.fix = baseFix;
-    s.satellites = baseSV;
-
-    sessionWriteIdx = (sessionWriteIdx + 1) % sessionCapacity;
-    if (sessionCount < sessionCapacity) sessionCount++;
-}
-
-static uint32_t sessionPhysicalIndex(uint32_t chronologicalIndex) {
-    uint32_t oldest = sessionCount < sessionCapacity ? 0 : sessionWriteIdx;
-    return (oldest + chronologicalIndex) % sessionCapacity;
-}
-
-static const char *sessionStateName(uint8_t state) {
-    return state == RELAY ? "RELAY" : (state == SURVEY_IN ? "SURVEY_IN" : "ACQUIRING");
-}
 
 static void processRTCMByte(uint8_t b);
 
@@ -436,6 +361,18 @@ static void processRTCMByte(uint8_t b) {
             rtcmCrcErrors++;
         }
         resetRtcmParser();
+    }
+}
+
+static void navPvtCallback(UBX_NAV_PVT_data_t *data) {
+    livePositionValid = data->flags.bits.gnssFixOK && !data->flags3.bits.invalidLlh &&
+                        (data->fixType == 3 || data->fixType == 4);
+    if (livePositionValid) {
+        liveLatitude = data->lat;
+        liveLongitude = data->lon;
+        liveHeightMm = data->height;
+        liveHAccMm = data->hAcc;
+        lastLivePositionMs = millis();
     }
 }
 
@@ -563,7 +500,7 @@ static bool configureGNSS() {
     myGNSS.addCfgValset(UBLOX_CFG_MSGOUT_RTCM_3X_TYPE1230_UART1, (uint8_t)1);
     ok &= myGNSS.sendCfgValset();
 
-    ok &= myGNSS.setAutoPVT(true);
+    ok &= myGNSS.setAutoPVTcallbackPtr(navPvtCallback);
     ok &= myGNSS.setAutoDOP(true);
     ok &= myGNSS.setAutoNAVSATcallbackPtr(navSatCallback);
 
@@ -612,145 +549,6 @@ static void appendJsonString(String &j, const String &value) {
     j += '"';
 }
 
-static void beginReportDownload(const __FlashStringHelper *contentType,
-                                const __FlashStringHelper *fileName) {
-    webServer.setContentLength(CONTENT_LENGTH_UNKNOWN);
-    String disposition = F("attachment; filename=\"");
-    disposition += fileName;
-    disposition += '"';
-    webServer.sendHeader(F("Content-Disposition"), disposition);
-    webServer.sendHeader(F("Cache-Control"), F("no-store"));
-    webServer.send(200, contentType, "");
-}
-
-static void serviceCriticalPathDuringReport() {
-    if (gnssReady) {
-        myGNSS.checkUblox();
-        myGNSS.checkCallbacks();
-    }
-    serviceStatusLed();
-    delay(0);
-}
-
-static void handleSessionCsv() {
-    beginReportDownload(F("text/csv"), F("rtk-base-session.csv"));
-    webServer.sendContent(F("uptime_s,state,fix,satellites,hacc_m,pdop,survey_s,survey_acc_m,rtcm_frames,rtcm_bytes,rtcm_fps,rtcm_bytes_s,rtcm_crc_errors,wifi_rssi_dbm\r\n"));
-    String line;
-    line.reserve(192);
-    String chunk;
-    chunk.reserve(4096);
-    uint32_t count = sessionCount;
-    for (uint32_t i = 0; i < count; i++) {
-        const SessionSample &s = sessionHistory[sessionPhysicalIndex(i)];
-        line = s.uptimeSec;
-        line += ','; line += sessionStateName(s.state);
-        line += ','; line += s.fix;
-        line += ','; line += s.satellites;
-        line += ','; line += String(s.hAccM, 3);
-        line += ','; line += String(s.pDop, 2);
-        line += ','; line += s.surveySec;
-        line += ','; line += String(s.surveyAccM, 3);
-        line += ','; line += s.rtcmFrames;
-        line += ','; line += s.rtcmBytes;
-        line += ','; line += String(s.rtcmFps, 1);
-        line += ','; line += String(s.rtcmBytesPerSec, 1);
-        line += ','; line += s.rtcmCrcErrors;
-        line += ','; line += s.wifiRssi;
-        line += F("\r\n");
-        chunk += line;
-        if (chunk.length() >= 3072) {
-            webServer.sendContent(chunk);
-            chunk = "";
-            serviceCriticalPathDuringReport();
-        }
-    }
-    if (chunk.length()) webServer.sendContent(chunk);
-    webServer.sendContent("");
-}
-
-static void handleSessionJson() {
-    beginReportDownload(F("application/json"), F("rtk-base-session.json"));
-    String line;
-    line.reserve(320);
-    String chunk;
-    chunk.reserve(4096);
-    line = F("{\"sampleIntervalSec\":1,\"capacity\":");
-    line += sessionCapacity;
-    line += F(",\"count\":"); line += sessionCount;
-    line += F(",\"samples\":[");
-    webServer.sendContent(line);
-    uint32_t count = sessionCount;
-    for (uint32_t i = 0; i < count; i++) {
-        const SessionSample &s = sessionHistory[sessionPhysicalIndex(i)];
-        line = i ? F(",{") : F("{");
-        line += F("\"t\":"); line += s.uptimeSec;
-        line += F(",\"state\":\""); line += sessionStateName(s.state); line += '"';
-        line += F(",\"fix\":"); line += s.fix;
-        line += F(",\"sv\":"); line += s.satellites;
-        line += F(",\"hAcc\":"); line += String(s.hAccM, 3);
-        line += F(",\"pdop\":"); line += String(s.pDop, 2);
-        line += F(",\"surveySec\":"); line += s.surveySec;
-        line += F(",\"surveyAcc\":"); line += String(s.surveyAccM, 3);
-        line += F(",\"frames\":"); line += s.rtcmFrames;
-        line += F(",\"bytes\":"); line += s.rtcmBytes;
-        line += F(",\"fps\":"); line += String(s.rtcmFps, 1);
-        line += F(",\"bytesPerSec\":"); line += String(s.rtcmBytesPerSec, 1);
-        line += F(",\"crcErrors\":"); line += s.rtcmCrcErrors;
-        line += F(",\"rssi\":"); line += s.wifiRssi;
-        line += '}';
-        chunk += line;
-        if (chunk.length() >= 3072) {
-            webServer.sendContent(chunk);
-            chunk = "";
-            serviceCriticalPathDuringReport();
-        }
-    }
-    if (chunk.length()) webServer.sendContent(chunk);
-    webServer.sendContent(F("]}"));
-    webServer.sendContent("");
-}
-
-static void handleSessionSummary() {
-    String j;
-    j.reserve(768);
-    j = F("{\"enabled\":"); j += sessionHistory ? F("true") : F("false");
-    j += F(",\"count\":"); j += sessionCount;
-    j += F(",\"capacity\":"); j += sessionCapacity;
-    j += F(",\"sampleIntervalSec\":1");
-    if (sessionCount) {
-        const SessionSample &first = sessionHistory[sessionPhysicalIndex(0)];
-        const SessionSample &last = sessionHistory[sessionPhysicalIndex(sessionCount - 1)];
-        float minPdop = INFINITY, sumPdop = 0.0f;
-        float minHAcc = INFINITY, sumHAcc = 0.0f;
-        uint32_t pdopSamples = 0, hAccSamples = 0;
-        uint8_t maxSatellites = 0;
-        for (uint32_t i = 0; i < sessionCount; i++) {
-            const SessionSample &s = sessionHistory[sessionPhysicalIndex(i)];
-            if (isfinite(s.pDop) && s.pDop > 0.0f && s.pDop < 50.0f) {
-                minPdop = min(minPdop, s.pDop); sumPdop += s.pDop; pdopSamples++;
-            }
-            if (isfinite(s.hAccM) && s.hAccM > 0.0f && s.hAccM < 100000.0f) {
-                minHAcc = min(minHAcc, s.hAccM); sumHAcc += s.hAccM; hAccSamples++;
-            }
-            maxSatellites = max(maxSatellites, s.satellites);
-        }
-        j += F(",\"startUptimeSec\":"); j += first.uptimeSec;
-        j += F(",\"endUptimeSec\":"); j += last.uptimeSec;
-        j += F(",\"durationSec\":"); j += last.uptimeSec - first.uptimeSec;
-        j += F(",\"maxSatellites\":"); j += maxSatellites;
-        j += F(",\"minPdop\":"); j += pdopSamples ? String(minPdop, 2) : F("null");
-        j += F(",\"avgPdop\":"); j += pdopSamples ? String(sumPdop / pdopSamples, 2) : F("null");
-        j += F(",\"minHAccM\":"); j += hAccSamples ? String(minHAcc, 3) : F("null");
-        j += F(",\"avgHAccM\":"); j += hAccSamples ? String(sumHAcc / hAccSamples, 3) : F("null");
-        j += F(",\"rtcmFrames\":"); j += last.rtcmFrames - first.rtcmFrames;
-        j += F(",\"rtcmBytes\":"); j += last.rtcmBytes - first.rtcmBytes;
-        j += F(",\"newCrcErrors\":"); j += last.rtcmCrcErrors - first.rtcmCrcErrors;
-    }
-    j += '}';
-    webServer.sendHeader(F("Cache-Control"), F("no-store"));
-    webServer.send(200, F("application/json"), j);
-}
-
 static void handleApiStatus() {
     String j;
     j.reserve(10000);
@@ -780,6 +578,12 @@ static void handleApiStatus() {
     j += F("]}");
 
     j += F(",\"gnss\":{\"ready\":"); j += gnssReady ? F("true") : F("false");
+    j += F(",\"retryCount\":"); j += gnssRetryCount;
+    j += F(",\"lastRetryMs\":"); j += gnssLastRetryDurationMs;
+    j += F(",\"maxBufferedBytes\":"); j += gnssMaxBufferedBytes;
+    j += F(",\"baud\":"); j += GPS_BAUD;
+    j += F(",\"rxPin\":"); j += GPS_RX_PIN;
+    j += F(",\"txPin\":"); j += GPS_TX_PIN;
     j += F(",\"sv\":"); j += baseSV;
     j += F(",\"fix\":"); j += baseFix;
     j += F(",\"hAcc\":"); j += String(baseHAcc, 3);
@@ -836,6 +640,13 @@ static void handleApiStatus() {
     double lat = savedLat / 1e7 + savedLatHp / 1e9;
     double lon = savedLon / 1e7 + savedLonHp / 1e9;
     double alt = savedAltCm / 100.0 + savedAltHp / 10000.0;
+    j += F(",\"livePos\":{\"valid\":");
+    j += (livePositionValid && lastLivePositionMs && millis() - lastLivePositionMs < 5000) ? F("true") : F("false");
+    j += F(",\"lat\":"); j += String(liveLatitude / 1e7, 7);
+    j += F(",\"lon\":"); j += String(liveLongitude / 1e7, 7);
+    j += F(",\"altEllipsoid\":"); j += String(liveHeightMm / 1000.0, 3);
+    j += F(",\"hAcc\":"); j += String(liveHAccMm / 1000.0, 3);
+    j += F("}");
     j += F(",\"pos\":{\"saved\":"); j += hasSavedPos ? F("true") : F("false");
     j += F(",\"lat\":"); j += String(lat, 9);
     j += F(",\"lon\":"); j += String(lon, 9);
@@ -847,9 +658,6 @@ static void handleApiStatus() {
     j += F(",\"system\":{\"heap\":"); j += ESP.getFreeHeap();
     j += F(",\"minHeap\":"); j += ESP.getMinFreeHeap();
     j += F(",\"psramFree\":"); j += ESP.getFreePsram();
-    j += F(",\"reportEnabled\":"); j += sessionHistory ? F("true") : F("false");
-    j += F(",\"reportSamples\":"); j += sessionCount;
-    j += F(",\"reportCapacity\":"); j += sessionCapacity;
     j += F(",\"wifiConnected\":"); j += WiFi.status() == WL_CONNECTED ? F("true") : F("false");
     j += F(",\"wifiRssi\":"); j += WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0;
     j += F(",\"ip\":"); appendJsonString(j, WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : String("-"));
@@ -862,30 +670,41 @@ static void handleApiStatus() {
     webServer.send(200, F("application/json"), j);
 }
 
-static void handleRoot() {
-    if (LittleFS.exists(F("/index.html"))) {
-        File f = LittleFS.open(F("/index.html"), "r");
-        webServer.streamFile(f, F("text/html"));
-        f.close();
-        return;
-    }
-    webServer.send(200, F("text/html"),
-        F("<!doctype html><meta charset='utf-8'><title>RTK Base</title>"
-          "<style>body{font:16px monospace;background:#111;color:#ddd;padding:2rem}a{color:#4af}</style>"
-          "<h2>RTK Base Station</h2><p>Dashboard filesystem is not installed.</p>"
-          "<p><a href='/api/status'>Open JSON status</a></p>"));
+// PlatformIO embeds these files in flash for the base and base-ota builds.
+#define EMBEDDED_ASSET(name, path) \
+    extern const uint8_t name##_start[] asm("_binary_" path "_start"); \
+    extern const uint8_t name##_end[] asm("_binary_" path "_end")
+EMBEDDED_ASSET(baseHtml, "data_index_html");
+EMBEDDED_ASSET(highchartsJs, "data_vendor_highcharts_highcharts_js");
+EMBEDDED_ASSET(highchartsMoreJs, "data_vendor_highcharts_highcharts_more_js");
+EMBEDDED_ASSET(leafletJs, "data_vendor_leaflet_leaflet_js");
+EMBEDDED_ASSET(leafletCss, "data_vendor_leaflet_leaflet_css");
+EMBEDDED_ASSET(layersPng, "data_vendor_leaflet_images_layers_png");
+EMBEDDED_ASSET(layers2xPng, "data_vendor_leaflet_images_layers_2x_png");
+EMBEDDED_ASSET(markerPng, "data_vendor_leaflet_images_marker_icon_png");
+EMBEDDED_ASSET(marker2xPng, "data_vendor_leaflet_images_marker_icon_2x_png");
+EMBEDDED_ASSET(markerShadowPng, "data_vendor_leaflet_images_marker_shadow_png");
+#undef EMBEDDED_ASSET
+
+static void sendEmbedded(const char *contentType, const uint8_t *start, const uint8_t *end) {
+    webServer.sendHeader(F("Cache-Control"), F("no-cache"));
+    webServer.send_P(200, contentType, reinterpret_cast<const char *>(start), end - start);
 }
 
 static void startNetworkServices() {
     if (networkReady) return;
     MDNS.begin(WIFI_HOSTNAME);
-    LittleFS.begin(false);
-    webServer.on("/", HTTP_GET, handleRoot);
-    webServer.serveStatic("/vendor/", LittleFS, "/vendor/");
+    webServer.on("/", HTTP_GET, [] { sendEmbedded("text/html; charset=utf-8", baseHtml_start, baseHtml_end); });
+    webServer.on("/vendor/highcharts/highcharts.js", HTTP_GET, [] { sendEmbedded("application/javascript", highchartsJs_start, highchartsJs_end); });
+    webServer.on("/vendor/highcharts/highcharts-more.js", HTTP_GET, [] { sendEmbedded("application/javascript", highchartsMoreJs_start, highchartsMoreJs_end); });
+    webServer.on("/vendor/leaflet/leaflet.js", HTTP_GET, [] { sendEmbedded("application/javascript", leafletJs_start, leafletJs_end); });
+    webServer.on("/vendor/leaflet/leaflet.css", HTTP_GET, [] { sendEmbedded("text/css", leafletCss_start, leafletCss_end); });
+    webServer.on("/vendor/leaflet/images/layers.png", HTTP_GET, [] { sendEmbedded("image/png", layersPng_start, layersPng_end); });
+    webServer.on("/vendor/leaflet/images/layers-2x.png", HTTP_GET, [] { sendEmbedded("image/png", layers2xPng_start, layers2xPng_end); });
+    webServer.on("/vendor/leaflet/images/marker-icon.png", HTTP_GET, [] { sendEmbedded("image/png", markerPng_start, markerPng_end); });
+    webServer.on("/vendor/leaflet/images/marker-icon-2x.png", HTTP_GET, [] { sendEmbedded("image/png", marker2xPng_start, marker2xPng_end); });
+    webServer.on("/vendor/leaflet/images/marker-shadow.png", HTTP_GET, [] { sendEmbedded("image/png", markerShadowPng_start, markerShadowPng_end); });
     webServer.on("/api/status", HTTP_GET, handleApiStatus);
-    webServer.on("/api/report/summary", HTTP_GET, handleSessionSummary);
-    webServer.on("/api/report/session.csv", HTTP_GET, handleSessionCsv);
-    webServer.on("/api/report/session.json", HTTP_GET, handleSessionJson);
     webServer.on("/api/survey-target", HTTP_POST, []() {
         if (!webServer.hasArg("targetMm")) {
             webServer.send(400, F("text/plain"), F("Missing targetMm"));
@@ -1007,7 +826,6 @@ void setup() {
 #endif
     delay(500);
     Serial.println(F("\n=== Headless RTK Base Station (3DR) ==="));
-    beginSessionHistory();
 
     Tele_Serial.setRxBufferSize(512);
     Tele_Serial.begin(TELE_BAUD, SERIAL_8N1, TELE_RX_PIN, TELE_TX_PIN);
@@ -1037,15 +855,19 @@ void loop() {
 
     if (!gnssReady) {
         static uint32_t lastRetryMs = 0;
-        if (millis() - lastRetryMs > 3000) {
+        gnssMaxBufferedBytes = max(gnssMaxBufferedBytes, GPS_Serial.available());
+        if (millis() - lastRetryMs > 10000) {
             lastRetryMs = millis();
-            if (myGNSS.begin(GPS_Serial)) {
+            gnssRetryCount++;
+            uint32_t retryStartedMs = millis();
+            bool connected = myGNSS.begin(GPS_Serial, 200);
+            gnssLastRetryDurationMs = millis() - retryStartedMs;
+            if (connected) {
                 gnssReady = true;
                 configureGNSS();
                 Serial.println(F("[GNSS] Reconnected"));
             }
         }
-        recordSessionSample();
         delay(2);
         return;
     }
@@ -1125,7 +947,6 @@ void loop() {
                           rtcmCrcErrors, age);
         }
     }
-    recordSessionSample();
     serviceStatusLed();
     delay(1);
 }

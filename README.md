@@ -171,7 +171,6 @@ Connect the base ESP32-S3 by USB:
 
 ```bash
 pio run -e base -t upload
-pio run -e base -t uploadfs
 pio device monitor -b 115200
 ```
 
@@ -185,9 +184,10 @@ pio run -e rover -t uploadfs
 pio device monitor -b 115200
 ```
 
-The `uploadfs` step installs the local dashboards and their offline JavaScript
-assets in LittleFS. Repeat it when files inside `data/` change. It is not
-normally required for a firmware-only update.
+The base dashboard and its local JavaScript and CSS assets are embedded in the
+base firmware. Rebuild and upload the base firmware after editing them; no base
+filesystem upload is needed. The rover uses LittleFS, so repeat its `uploadfs`
+step when the rover dashboard or its local assets change.
 
 ### OTA firmware updates
 
@@ -256,8 +256,9 @@ The rover dashboard provides:
 - Waypoints
 - GPX and CSV export
 
-Leaflet and Highcharts are stored locally in `data/vendor`, so the dashboards
-do not depend on an internet connection after the filesystem has been uploaded.
+Leaflet and Highcharts are stored locally in `data/vendor`. They are embedded in
+the base firmware and uploaded to LittleFS for the rover. Map tiles still require
+an internet connection.
 
 ## RTCM messages
 
