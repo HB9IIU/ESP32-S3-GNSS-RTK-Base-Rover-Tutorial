@@ -238,6 +238,21 @@ static uint32_t espNowSendErrors = 0;
 static String gnssModule = "unknown";
 static String gnssFirmware = "unknown";
 static String gnssProtocol = "unknown";
+static String gnssHardware = "unknown";
+static String gnssChipId = "unknown";
+static String gnssSystems = "unknown";
+
+// Antenna and interference state, polled from the receiver every few seconds.
+#define RF_POLL_MS       10000
+#define RF_STALE_MS      35000   // Tolerate a few missed replies before reporting a problem
+#define GNSS_QUIET_MS    60
+static UBX_MON_RF_data_t rfInfo;
+static bool rfInfoValid = false;
+static uint32_t rfFailures = 0;
+
+// Read once at startup: getSketchSize() walks the whole image in flash.
+static uint32_t firmwareSize = 0;
+static uint32_t firmwareSlotSize = 0;
 
 static void processRTCMByte(uint8_t b);
 
@@ -478,8 +493,56 @@ static void cacheModuleInfo() {
                    String(myGNSS.getProtocolVersionLow());
 }
 
+// UBX-MON-VER text fields are fixed width and may not be zero-terminated.
+static String fixedText(const uint8_t *field, size_t width) {
+    String text;
+    for (size_t i = 0; i < width && field[i]; i++) text += (char)field[i];
+    return text;
+}
+
+// Details that getModuleInfo() does not expose: hardware version, supported
+// satellite systems and the unique chip ID. Failures leave "unknown".
+static void cacheModuleDetails() {
+    uint8_t payload[MAX_PAYLOAD_SIZE] = {0};
+    ubxPacket request = {UBX_CLASS_MON, UBX_MON_VER, 0, 0, 0, payload, 0, 0,
+                         SFE_UBLOX_PACKET_VALIDITY_NOT_DEFINED,
+                         SFE_UBLOX_PACKET_VALIDITY_NOT_DEFINED};
+    if (myGNSS.sendCommand(&request) == SFE_UBLOX_STATUS_DATA_RECEIVED && request.len >= 40) {
+        gnssHardware = fixedText(payload + 30, 10);
+        String systems;
+        for (uint16_t at = 40; at + 30 <= request.len && at + 30 <= sizeof(payload); at += 30) {
+            String text = fixedText(payload + at, 30);
+            // Constellations are listed as "GPS;GLO;GAL;BDS" and "SBAS;QZSS".
+            if (text.indexOf('=') >= 0 || text.indexOf(';') < 0) continue;
+            text.replace(";", ", ");
+            if (systems.length()) systems += ", ";
+            systems += text;
+        }
+        if (systems.length()) gnssSystems = systems;
+    }
+
+    UBX_SEC_UNIQID_data_t id;
+    if (myGNSS.getUniqueChipId(&id)) gnssChipId = myGNSS.getUniqueChipIdStr(&id);
+}
+
+static const char *resetReasonName() {
+    switch (esp_reset_reason()) {
+        case ESP_RST_POWERON:   return "Power on";
+        case ESP_RST_EXT:       return "Reset pin";
+        case ESP_RST_SW:        return "Software restart";
+        case ESP_RST_PANIC:     return "Crash";
+        case ESP_RST_INT_WDT:
+        case ESP_RST_TASK_WDT:
+        case ESP_RST_WDT:       return "Watchdog";
+        case ESP_RST_BROWNOUT:  return "Brownout";
+        case ESP_RST_DEEPSLEEP: return "Deep sleep";
+        default:                return "Unknown";
+    }
+}
+
 static bool configureGNSS() {
     cacheModuleInfo();
+    cacheModuleDetails();
     bool ok = true;
     ok &= myGNSS.setUART1Input(COM_TYPE_UBX);
     ok &= myGNSS.setUART1Output(COM_TYPE_UBX | COM_TYPE_RTCM3);
@@ -551,7 +614,7 @@ static void appendJsonString(String &j, const String &value) {
 
 static void handleApiStatus() {
     String j;
-    j.reserve(10000);
+    j.reserve(12000);
     j = F("{\"state\":\"");
     j += baseState == RELAY ? "RELAY" : (baseState == SURVEY_IN ? "SURVEY_IN" : "ACQUIRING");
     j += F("\",\"uptime\":"); j += millis() / 1000;
@@ -592,7 +655,20 @@ static void handleApiStatus() {
     j += F(",\"module\":"); appendJsonString(j, gnssModule);
     j += F(",\"firmware\":"); appendJsonString(j, gnssFirmware);
     j += F(",\"protocol\":"); appendJsonString(j, gnssProtocol);
-    j += F("}");
+    j += F(",\"hardware\":"); appendJsonString(j, gnssHardware);
+    j += F(",\"chipId\":"); appendJsonString(j, gnssChipId);
+    j += F(",\"systems\":"); appendJsonString(j, gnssSystems);
+    j += F(",\"rfFailures\":"); j += rfFailures;
+    j += F(",\"rf\":[");
+    for (uint8_t i = 0; rfInfoValid && i < min((uint16_t)rfInfo.header.nBlocks, UBX_MON_RF_MAX_BLOCKS); i++) {
+        if (i) j += ',';
+        j += F("{\"band\":"); j += rfInfo.blocks[i].blockId;
+        j += F(",\"antenna\":"); j += rfInfo.blocks[i].antStatus;
+        j += F(",\"jamState\":"); j += rfInfo.blocks[i].flags.bits.jammingState;
+        j += F(",\"jamInd\":"); j += rfInfo.blocks[i].jamInd;
+        j += '}';
+    }
+    j += F("]}");
 
     j += F(",\"signals\":{\"gps\":["); j += sigGpsEna; j += ','; j += sigGpsL1; j += ','; j += sigGpsL2; j += ']';
     j += F(",\"glo\":["); j += sigGloEna; j += ','; j += sigGloL1; j += ','; j += sigGloL2; j += ']';
@@ -658,6 +734,16 @@ static void handleApiStatus() {
     j += F(",\"system\":{\"heap\":"); j += ESP.getFreeHeap();
     j += F(",\"minHeap\":"); j += ESP.getMinFreeHeap();
     j += F(",\"psramFree\":"); j += ESP.getFreePsram();
+    j += F(",\"chip\":"); appendJsonString(j, ESP.getChipModel());
+    j += F(",\"chipRev\":"); j += ESP.getChipRevision();
+    j += F(",\"cores\":"); j += ESP.getChipCores();
+    j += F(",\"cpuMHz\":"); j += ESP.getCpuFreqMHz();
+    j += F(",\"flashSize\":"); j += ESP.getFlashChipSize();
+    j += F(",\"psramSize\":"); j += ESP.getPsramSize();
+    j += F(",\"tempC\":"); j += String(temperatureRead(), 0);
+    j += F(",\"resetReason\":\""); j += resetReasonName(); j += '"';
+    j += F(",\"firmwareSize\":"); j += firmwareSize;
+    j += F(",\"firmwareSlot\":"); j += firmwareSlotSize;
     j += F(",\"wifiConnected\":"); j += WiFi.status() == WL_CONNECTED ? F("true") : F("false");
     j += F(",\"wifiRssi\":"); j += WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0;
     j += F(",\"ip\":"); appendJsonString(j, WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : String("-"));
@@ -827,6 +913,9 @@ void setup() {
 #endif
     delay(500);
     Serial.println(F("\n=== Headless RTK Base Station (3DR) ==="));
+    Serial.printf("[SYS] Last restart: %s\n", resetReasonName());
+    firmwareSize = ESP.getSketchSize();
+    firmwareSlotSize = ESP.getFreeSketchSpace();
 
     Tele_Serial.setRxBufferSize(512);
     Tele_Serial.begin(TELE_BAUD, SERIAL_8N1, TELE_RX_PIN, TELE_TX_PIN);
@@ -873,9 +962,31 @@ void loop() {
         return;
     }
 
+    static uint32_t lastGnssByteMs = 0;
+    if (GPS_Serial.available()) lastGnssByteMs = millis();
+
     // This services UBX monitoring and invokes processRTCM for RTCM bytes.
     myGNSS.checkUblox();
     myGNSS.checkCallbacks();
+
+    // The receiver sends its data in a burst every second, and a reply queues
+    // behind it. Ask in the quiet gap after a burst so the reply comes quickly;
+    // if no gap is seen for a while, ask anyway. RTCM keeps flowing meanwhile.
+    static uint32_t lastRfPollMs = 0, lastRfReplyMs = 0;
+    uint32_t sinceRfPoll = millis() - lastRfPollMs;
+    if ((sinceRfPoll >= RF_POLL_MS && millis() - lastGnssByteMs >= GNSS_QUIET_MS) ||
+        sinceRfPoll >= RF_POLL_MS + 3000) {
+        UBX_MON_RF_data_t reply;
+        if (myGNSS.getRFinformation(&reply)) {
+            rfInfo = reply;
+            rfInfoValid = true;
+            lastRfReplyMs = millis();
+        } else {
+            rfFailures++;
+        }
+        lastRfPollMs = millis();
+    }
+    if (rfInfoValid && millis() - lastRfReplyMs > RF_STALE_MS) rfInfoValid = false;
 
     static uint32_t lastStatusMs = 0;
     static uint32_t previousFrames = 0;
