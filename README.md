@@ -51,6 +51,10 @@ The correction link is deliberately simple: validated RTCM3 frames are relayed
 as a byte stream. Wi-Fi is used for monitoring and OTA updates, not for the
 critical base-to-rover correction path.
 
+An optional third device, a low-cost **LC29H rover**, receives the same
+corrections over ESP-NOW instead of a 3DR radio. See
+[LC29H rover (optional)](#lc29h-rover-optional).
+
 ## The hardware
 
 Each station uses:
@@ -79,6 +83,11 @@ position is reapplied to the ZED-F9P and the base returns directly to fixed
 position/relay mode. A new survey is only required if the saved profile is
 cleared, rejected, or the physical antenna position changes.
 
+The survey ends only when both targets are met. A tight accuracy target can take
+many hours, and **any restart before it finishes, including an OTA update, starts
+the survey again**. A looser target finishes sooner, but shifts all absolute rover
+positions by the error of the base position.
+
 ### Rover
 
 ![ESP32-S3 RTK rover](Doc/Rover.png)
@@ -87,6 +96,15 @@ The rover combines its own satellite observations with the RTCM3 corrections
 received from the base. Its web interface shows position, fix type, satellite
 information, correction activity, and a map. It can also record a track, create
 waypoints, and export data as GPX or CSV.
+
+### LC29H rover (optional)
+
+![LC29H rover](Doc/LC29H.png)
+
+A smaller rover built from a generic ESP32 development board and a Quectel
+LC29H(EA) module. The base broadcasts its corrections over ESP-NOW in addition to
+the 3DR link, so this rover needs no telemetry radio. It must join the same Wi-Fi
+network as the base, because ESP-NOW uses the same radio channel.
 
 ## Wiring
 
@@ -105,9 +123,17 @@ radios use UART2.
 Remember that UART TX and RX lines cross: **TX connects to RX**, and all
 devices must share a common ground.
 
+The LC29H rover connects the module's TX to GPIO 16 and its RX to GPIO 17.
+
 > Check voltage levels and power requirements for your exact GNSS and telemetry
 > hardware before connecting it. Do not assume every 3DR radio or breakout
 > board is powered the same way.
+>
+> Do not run the GNSS board and the radio from the ESP32's 3.3 V pin: it may not
+> supply enough current for both. In this build, a base wired that way lost its
+> ZED-F9P firmware, and the trouble stopped after both were moved to a 5 V supply.
+> The cause was not proven, but it is an easy risk to avoid. Use 5 V only on boards
+> with a 5 V input.
 
 ![ESP32-S3 pinout used while building the project](Doc/ESP32-S3-WIDE-pinout.png)
 
@@ -117,7 +143,7 @@ The project uses PlatformIO with the Arduino framework. All third-party
 application libraries are included locally under `lib/`; PlatformIO does not
 download them through `lib_deps`.
 
-The four build environments are:
+The build environments are:
 
 | Environment | Purpose |
 |---|---|
@@ -125,11 +151,14 @@ The four build environments are:
 | `base-ota` | Wireless firmware update of the base station |
 | `rover` | Initial USB upload to the rover |
 | `rover-ota` | Wireless firmware update of the rover |
+| `lc29h-rover` | Initial USB upload to the LC29H rover |
+| `lc29h-rover-ota` | Wireless firmware update of the LC29H rover |
 
-The two main programs are:
+The main programs are:
 
 - `src/baseStationTele.cpp`
 - `src/roverStationTele.cpp`
+- `src/lc29hRoverTele.cpp`
 
 ## Before building
 
@@ -140,17 +169,19 @@ Open this repository as the PlatformIO project.
 
 ### 2. Configure Wi-Fi and OTA credentials
 
-The Wi-Fi SSID, Wi-Fi password, hostnames, and OTA passwords are currently
-defined near the top of the two application source files:
+Credentials live in two local files that Git ignores. Create them from the
+templates:
 
-- `src/baseStationTele.cpp`
-- `src/roverStationTele.cpp`
+```bash
+cp src/myconfig.h.example src/myconfig.h
+cp platformio_local.ini.example platformio_local.ini
+```
 
-Change these values for your network before publishing or sharing a compiled
-firmware image.
+- `src/myconfig.h`: Wi-Fi name and password, and one OTA password per device
+- `platformio_local.ini`: the same OTA passwords, used when uploading over Wi-Fi
 
-> Do not commit real Wi-Fi or OTA credentials to a public repository. For a
-> public fork, move secrets into an ignored local configuration header.
+> Never commit these two files, and do not share a compiled firmware image: it
+> contains your credentials.
 
 ### 3. Configure the telemetry radios
 
@@ -184,10 +215,20 @@ pio run -e rover -t uploadfs
 pio device monitor -b 115200
 ```
 
-The base dashboard and its map library are compressed and embedded in the base
-firmware by `scripts/embed_base_assets.py`, which runs before each build. Rebuild and upload the base firmware after editing them; no base
-filesystem upload is needed. The rover uses LittleFS, so repeat its `uploadfs`
-step when the rover dashboard or its local assets change.
+### Initial LC29H rover installation
+
+```bash
+pio run -e lc29h-rover -t upload
+pio run -e lc29h-rover -t uploadfs
+```
+
+### Updating the web dashboards
+
+- **Base:** the dashboard is part of the firmware. `scripts/embed_base_assets.py`
+  compresses `data/index.html` and the map library before each build, so an
+  ordinary firmware upload is all you need.
+- **Rovers:** the dashboards are stored in LittleFS. Repeat the `uploadfs` step
+  when their pages or libraries change.
 
 ### OTA firmware updates
 
@@ -196,16 +237,19 @@ Once the stations are running and connected to Wi-Fi:
 ```bash
 pio run -e base-ota -t upload
 pio run -e rover-ota -t upload
+pio run -e lc29h-rover-ota -t upload
 ```
 
 The configured mDNS addresses are:
 
 - Base: `http://rtk-base-tele.local`
 - Rover: `http://rtk-rover-tele.local`
+- LC29H rover: `http://rtk-lc29h-rover.local`
 
 A normal OTA update preserves the base station's saved survey position. RTCM
 relay pauses during the update and reboot, then resumes after the stored fixed
-position has been loaded.
+position has been loaded. If no position has been saved yet, the update restarts
+the survey.
 
 ## First operation
 
@@ -231,16 +275,41 @@ to both receivers.
 The base dashboard provides:
 
 - Acquisition, survey-in, and relay state
-- Survey duration and estimated accuracy
-- Satellite and signal information
+- Survey duration, estimated accuracy, and convergence graph
+- Satellite sky plot and signal strength
 - Position quality, horizontal accuracy, and PDOP
 - RTCM frame types, rate, byte count, and CRC diagnostics
+- Map with the saved base position, or the live position until one is saved
+- Module info: GNSS module and ESP32 details, interference level, temperature, and
+  last restart reason
+- Event log
 - Adjustable survey accuracy target
-- Manual re-survey control
-- Session summary and CSV/JSON report downloads
+- Manual re-survey and reboot controls
+
+The same data is available as JSON at `/api/status` and `/api/log`.
 
 Using **re-survey** intentionally clears the saved base profile. Do this whenever
 the base antenna has been moved.
+
+### Event log
+
+The log shows the last 50 events: starts and restart reasons, Wi-Fi loss and
+recovery, survey progress, GNSS or correction failures, and OTA updates. It is kept
+in flash and survives restarts and power cuts. Times come from the GNSS module.
+
+### Wi-Fi recovery
+
+Corrections do not depend on the router, so the base keeps relaying when Wi-Fi is
+lost:
+
+| Offline for | Action |
+|---|---|
+| 0 to 5 min | Retries every minute |
+| 5 min | Restarts the Wi-Fi radio once |
+| 15 min | Reboots once per router outage, and only while relaying from a saved position |
+
+It never reboots during a survey. The limits are `WIFI_RADIO_RESET_S` and
+`WIFI_REBOOT_S` in `src/baseStationTele.cpp`.
 
 ## Rover web dashboard
 
@@ -257,9 +326,8 @@ The rover dashboard provides:
 - GPX and CSV export
 
 Leaflet and Highcharts are stored locally in `data/vendor`. The base firmware
-embeds only Leaflet and draws its own charts; the rover uses both from LittleFS.
-Map tiles still require
-an internet connection.
+embeds only Leaflet and draws its own charts; the rovers use both from LittleFS.
+Map tiles still require an internet connection.
 
 ## RTCM messages
 
@@ -286,10 +354,16 @@ generated before the base has a valid fixed position are discarded.
 ├── lib/
 │   ├── Adafruit_NeoPixel/
 │   └── SparkFun_u-blox_GNSS_v3/
+├── scripts/
+│   └── embed_base_assets.py    Compresses the base dashboard before each build
 ├── src/
 │   ├── baseStationTele.cpp
-│   └── roverStationTele.cpp
+│   ├── eventLog.h              Event log of the base
+│   ├── roverStationTele.cpp
+│   ├── lc29hRoverTele.cpp
+│   └── myconfig.h.example      Template for Wi-Fi and OTA credentials
 ├── platformio.ini
+├── platformio_local.ini.example
 └── README.md
 ```
 

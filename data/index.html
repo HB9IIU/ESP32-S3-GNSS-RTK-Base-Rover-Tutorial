@@ -12,6 +12,7 @@
     .grid{display:grid;grid-template-columns:repeat(12,1fr);gap:12px}.span-12{grid-column:span 12}.span-8{grid-column:span 8}.span-7{grid-column:span 7}.span-6{grid-column:span 6}.span-5{grid-column:span 5}.span-4{grid-column:span 4}
     .card{background:var(--panel);border:1px solid var(--line);border-radius:7px;overflow:hidden}.card h2{font-size:14px;margin:0;padding:11px 14px;background:var(--head);border-bottom:1px solid var(--line)}.body{padding:14px}.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;text-align:center}.label{text-transform:uppercase;color:var(--muted);font-size:11px;letter-spacing:.07em}.value{font-size:24px;font-weight:750;margin-top:4px}.small-value{font-size:16px;font-weight:700;margin-top:6px}    table{width:100%;border-collapse:collapse}td,th{padding:7px 8px;border-bottom:1px solid var(--line);text-align:left}td:last-child,th:last-child{text-align:right}.progress{height:7px;background:#252b33;border-radius:4px;overflow:hidden}.bar{height:100%;background:var(--blue);width:0}.rowline{display:flex;justify-content:space-between;margin:8px 0 5px}.hidden{display:none}.chart{height:350px}
     .chart svg,.chart-short svg{display:block;width:100%}.sky svg{height:calc(100% - 32px)}.legend{display:flex;flex-wrap:wrap;justify-content:center;gap:4px 14px;font-size:12px}.legend i{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:5px}
+    .log-title{display:flex;justify-content:space-between;align-items:center}.log{max-height:360px;overflow:auto;padding:6px 14px 14px}.log td:first-child{white-space:nowrap;width:1%;padding-right:22px}.log td:last-child{text-align:left}
     .modules{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,380px),1fr));gap:18px 28px}.modules td:last-child{overflow-wrap:anywhere}.modules .label{margin-bottom:6px}
     .cno{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;grid-auto-rows:18px;gap:1px 16px;padding:12px 14px;overflow:auto;font-size:11px}.cno div{display:grid;grid-template-columns:68px 1fr 18px;align-items:center;gap:6px;white-space:nowrap}.cno b{display:block;height:9px;border-radius:2px}.cno .unused{opacity:.45}.cno div span:last-child{text-align:right}.map{height:520px;background:#0d1117}.map-note{padding:9px 14px;border-bottom:1px solid var(--line)}.footer{text-align:center;color:var(--muted);font-size:12px;margin:16px}.button{border:1px solid var(--red);background:transparent;color:var(--red);padding:7px 10px;border-radius:5px;cursor:pointer}.button:hover{background:#3b171b}.config-button{border-color:var(--blue);color:var(--blue)}.config-button:hover{background:#12243b}.number-input{width:130px;background:#0d1117;color:var(--text);border:1px solid var(--line);border-radius:5px;padding:8px}.pill{display:inline-block;border:1px solid var(--line);padding:2px 6px;border-radius:10px;font-size:11px;margin-left:5px}.leaflet-control-layers,.leaflet-popup-content-wrapper,.leaflet-popup-tip{background:#21262d;color:var(--text)}
     @media(max-width:780px){.header{align-items:flex-start}.header-right{justify-content:flex-end}.header-status{width:100%;justify-content:flex-end}.span-8,.span-7,.span-6,.span-5,.span-4{grid-column:span 12}.metrics{grid-template-columns:repeat(2,1fr)}.title{font-size:19px}.chart{height:310px}.sky{height:350px}}
@@ -70,6 +71,8 @@
     <section class="card span-12"><h2>Module info</h2><div class="body modules"><div><div class="label">GNSS module</div><table id="gnss-info"></table></div><div><div class="label">ESP32</div><table id="esp-info"></table></div></div></section>
 
     <section class="card span-12"><h2>Base location</h2><div id="map-note" class="map-note muted">Waiting for a valid position.</div><div id="base-map" class="map"></div></section>
+
+    <section class="card span-12"><h2 class="log-title">Event log <button class="button" id="clear-log" type="button">Clear log</button></h2><div class="log"><table id="event-log"><tr><td class="muted">Loading...</td></tr></table></div></section>
   </div>
   <div id="updated" class="footer">Connecting...</div>
 </main>
@@ -123,7 +126,7 @@ function updateSatellites(group){
   put('cno-chart',heard.sort((a,b)=>b.cno-a.cno||a.g-b.g||a.id-b.id).map(s=>`<div class="${s.used?'':'unused'}" title="${s.used?'Used in solution':'Visible, not used'}"><span>${satName(s)}</span><span><b style="width:${Math.min(100,s.cno/60*100).toFixed(0)}%;background:${satColor(s)}"></b></span><span>${s.cno}</span></div>`).join('')||'<span class="muted">No satellites</span>');
 }
 const ANTENNA=['Starting','Unknown','OK','Short circuit','Not connected'],JAMMING=['Not monitored','OK','Warning','Critical'];
-const RESTART_CLASS={'Power on':'ok','Software restart':'ok',Brownout:'bad',Crash:'bad',Watchdog:'bad'};
+const RESTART_CLASS={'Power on':'ok','Software restart':'ok','Wi-Fi recovery':'warn',Brownout:'bad',Crash:'bad',Watchdog:'bad'};
 function updateModules(d){
   const g=d.gnss,s=d.system,rf=g.rf||[],mb=n=>+(n/1048576).toFixed(2)+' MB';
   const rows=list=>list.map(([name,value,cls])=>`<tr><td>${name}</td><td class="${cls||''}">${value}</td></tr>`).join('');
@@ -140,6 +143,23 @@ function updateModules(d){
     ['Chip temperature',s.tempC+' °C',s.tempC>=80?'bad':s.tempC>=70?'warn':''],['Last restart',s.resetReason,RESTART_CLASS[s.resetReason]],
     ['Firmware size',`${mb(s.firmwareSize)} of ${mb(s.firmwareSlot)}`],['Firmware build',s.build]]));
 }
+// The log is fetched only when the status says that it has changed.
+let logVersion;
+const LOG_CLASS=['','ok','warn','bad'];
+async function updateLog(version){
+  if(version===undefined||version===logVersion)return;
+  try{
+    const r=await fetch('/api/log',{cache:'no-store',signal:AbortSignal.timeout(10000)});if(!r.ok)throw Error('HTTP '+r.status);
+    const when=e=>e.t?new Date(e.t*1000).toLocaleString(undefined,{day:'2-digit',month:'short',hour:'2-digit',minute:'2-digit',second:'2-digit'}):fmtUp(e.up)+' after start';
+    put('event-log',(await r.json()).map(e=>`<tr><td class="muted">${when(e)}</td><td class="${LOG_CLASS[e.level]||''}">${e.text}</td></tr>`).join('')||'<tr><td class="muted">No events yet</td></tr>');
+    logVersion=version;
+  }catch(e){/* Tried again with the next status update */}
+}
+document.getElementById('clear-log').addEventListener('click',async()=>{
+  if(!confirm('Clear the event log?'))return;
+  try{const r=await fetch('/api/log/clear',{method:'POST'});if(!r.ok)throw Error('HTTP '+r.status);logVersion=undefined}
+  catch(e){alert('The log could not be cleared: '+e.message)}
+});
 function niceStep(range,count){const raw=range/count,p=10**Math.floor(Math.log10(raw));return[1,2,5,10].find(m=>m*p>=raw)*p}
 function drawSurvey(d){
   const el=document.getElementById('survey-chart'),W=el.clientWidth,H=300,h=d.svIn.history||[];if(!W)return;
@@ -189,7 +209,7 @@ async function update(){try{
   const r=await fetch('/api/status',{cache:'no-store',signal:AbortSignal.timeout(10000)});if(!r.ok)throw Error('HTTP '+r.status);const d=await r.json();
   const relay=d.state==='RELAY',acquiring=d.state==='ACQUIRING',state=document.getElementById('state');state.textContent=relay?'RELAYING RTCM3':acquiring?'STABILIZING':'SURVEY-IN';state.className='badge '+(relay?'bg-ok':'bg-warn');document.getElementById('uptime').textContent='up '+fmtUp(d.uptime);updateSurvey(d);const targetInput=document.getElementById('survey-target-mm');if(document.activeElement!==targetInput)targetInput.value=d.config.surveyTargetMm;document.getElementById('survey-target-note').textContent=relay?'Saved changes apply on the next re-survey.':d.state==='SURVEY_IN'?'Applying a change restarts Survey-In.':'This target will be used when Survey-In starts.';
   document.getElementById('frames').textContent=d.rtcm.frames.toLocaleString();document.getElementById('bytes').textContent=fmtBytes(d.rtcm.bytes);document.getElementById('rate').textContent=d.rtcm.fps.toFixed(1)+' fps / '+fmtBytes(Math.round(d.rtcm.bps))+'/s';const ageEl=document.getElementById('rtcm-age');ageEl.textContent=fmtAge(d.rtcm.ageSec);ageEl.className='small-value '+(relay?qualityClass(d.rtcm.ageSec,2,5):'muted');document.getElementById('frames').className='value '+(relay?'ok':'muted');document.getElementById('bytes').style.color=relay?'var(--cyan)':'var(--muted)';document.getElementById('relay-note').textContent=relay?'':'Starts when the survey is complete';
-  updateSatellites(d.satellites);
+  updateSatellites(d.satellites);await updateLog(d.log);
   put('rtcm-types',Object.entries(d.rtcm.types).map(([type,v])=>`<tr><td><b>${type}</b></td><td class="muted">${RTCM_DESC[type]||'Unknown'}</td><td>${v.count.toLocaleString()}</td><td class="${relay?qualityClass(v.ageSec,2,10):'muted'}">${fmtAge(v.ageSec)}</td></tr>`).join(''));
   document.getElementById('sv-used').textContent=d.gnss.sv;document.getElementById('fix').textContent=FIX[d.gnss.fix]||d.gnss.fix;const pd=document.getElementById('pdop');pd.textContent=d.gnss.qualityLive&&d.gnss.pdop<50?d.gnss.pdop.toFixed(2):'N/A';pd.className=d.gnss.qualityLive&&d.gnss.pdop<50?qualityClass(d.gnss.pdop,1.5,2.5):'muted';document.getElementById('hacc').textContent=d.gnss.hAcc.toFixed(3)+' m';updateModules(d);
   const p=d.pos;put('profile',p.saved?`<div class="ok"><b>Saved high-precision profile active</b></div><table><tr><td>Latitude</td><td>${p.lat.toFixed(9)} deg</td></tr><tr><td>Longitude</td><td>${p.lon.toFixed(9)} deg</td></tr><tr><td>Ellipsoid altitude</td><td>${p.altEllipsoid.toFixed(4)} m</td></tr><tr><td>Survey duration</td><td>${p.surveySec} s</td></tr><tr><td>Survey uncertainty</td><td>${p.surveyAccMm} mm</td></tr></table><form method="post" action="/api/resurvey" onsubmit="return confirm('Are you sure you want to clear the saved base position and start a new Survey-In?')"><button class="button" type="submit">Clear profile and re-survey</button></form>`:`<div class="warn"><b>No saved base position</b></div><p class="muted">${acquiring?'Survey-In starts once the GNSS solution is stable.':'Survey-In is running.'} The position is saved automatically when it finishes. Restarting the base before then starts the survey again.</p>`);lastStatus=d;loadMapLibrary();updateBaseMap(p,d.livePos);

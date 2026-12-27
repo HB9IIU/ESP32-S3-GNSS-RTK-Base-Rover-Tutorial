@@ -20,6 +20,7 @@
 #ifdef RGB_LED_PIN
 #include <Adafruit_NeoPixel.h>
 #endif
+#include "eventLog.h"
 #include "myconfig.h"   // WIFI_SSID, WIFI_PASS, BASE_OTA_PASSWORD — copy from myconfig.h.example
 
 // Generic defaults. PlatformIO build flags can override these for another
@@ -53,6 +54,8 @@
 #define WIFI_HOSTNAME    "rtk-base-tele"
 #define WIFI_TIMEOUT_S   20
 #define WIFI_RETRY_S     60
+#define WIFI_RADIO_RESET_S 300   // Offline this long: switch the Wi-Fi radio off and on
+#define WIFI_REBOOT_S    900     // Offline this long: reboot, if it is safe to do so
 #define OTA_PASSWORD     BASE_OTA_PASSWORD
 
 #define RTCM_PREAMBLE    0xD3
@@ -77,6 +80,16 @@ static bool networkReady = false;
 static bool wifiAttempting = false;
 static uint32_t wifiAttemptStartedMs = 0;
 static uint32_t lastWifiAttemptMs = 0;
+static uint32_t lastWifiOnlineMs = 0;        // Stays 0 until the first connection
+static bool wifiConnectedSinceBoot = false;
+static bool wifiRadioResetDone = false;
+
+// Survives a software restart (but not a power cut), so the dashboard can say
+// why the base restarted.
+#define WIFI_RECOVERY_MAGIC 0x57694669UL
+RTC_NOINIT_ATTR static uint32_t wifiRecoveryMarker;
+static bool restartedForWifi = false;
+
 static bool rebootRequested = false;
 static uint32_t rebootAtMs = 0;
 
@@ -246,8 +259,11 @@ static String gnssSystems = "unknown";
 #define RF_POLL_MS       10000
 #define RF_STALE_MS      35000   // Tolerate a few missed replies before reporting a problem
 #define GNSS_QUIET_MS    60
+#define WIFI_LOST_LOG_MS 10000   // Do not log shorter Wi-Fi interruptions
+#define RTCM_STOPPED_MS  30000
 static UBX_MON_RF_data_t rfInfo;
 static bool rfInfoValid = false;
+static bool gnssLostLogged = false;
 static uint32_t rfFailures = 0;
 
 // Read once at startup: getSketchSize() walks the whole image in flash.
@@ -380,6 +396,8 @@ static void processRTCMByte(uint8_t b) {
 }
 
 static void navPvtCallback(UBX_NAV_PVT_data_t *data) {
+    if (data->valid.bits.validDate && data->valid.bits.validTime && data->valid.bits.fullyResolved)
+        setLogClock(utcToEpoch(data->year, data->month, data->day, data->hour, data->min, data->sec));
     livePositionValid = data->flags.bits.gnssFixOK && !data->flags3.bits.invalidLlh &&
                         (data->fixType == 3 || data->fixType == 4);
     if (livePositionValid) {
@@ -479,6 +497,7 @@ static void clearBaseProfileAndSurvey() {
     savedSurveySec = 0;
     savedSurveyAccMm = 0;
     myGNSS.setUART1Output(COM_TYPE_UBX | COM_TYPE_RTCM3);
+    logEvent(EV_POSITION_CLEARED);
     prepareForSurvey();
     Serial.println(F("[BASE] Saved profile cleared; GNSS stabilization started"));
 }
@@ -525,8 +544,15 @@ static void cacheModuleDetails() {
     if (myGNSS.getUniqueChipId(&id)) gnssChipId = myGNSS.getUniqueChipIdStr(&id);
 }
 
-static const char *resetReasonName() {
-    switch (esp_reset_reason()) {
+#define RESTART_WIFI_RECOVERY 100   // Stored in the event log, next to esp_reset_reason_t
+
+static int restartReason() {
+    return restartedForWifi ? RESTART_WIFI_RECOVERY : (int)esp_reset_reason();
+}
+
+const char *restartReasonName(int reason) {
+    switch (reason) {
+        case RESTART_WIFI_RECOVERY: return "Wi-Fi recovery";
         case ESP_RST_POWERON:   return "Power on";
         case ESP_RST_EXT:       return "Reset pin";
         case ESP_RST_SW:        return "Software restart";
@@ -588,10 +614,12 @@ static bool configureGNSS() {
         if (myGNSS.setStaticPosition(savedLat, savedLatHp, savedLon, savedLonHp,
                                      savedAltCm, savedAltHp, true)) {
             baseState = RELAY;
+            logEvent(EV_POSITION_LOADED);
             svInTime = savedSurveySec;
             svInAcc = savedSurveyAccMm / 1000.0f;
             svInValid = true;
         } else {
+            logEvent(EV_POSITION_REJECTED);
             Serial.println(F("[BASE] Saved profile rejected; preparing a new Survey-In"));
             hasSavedPos = false;
             prepareForSurvey();
@@ -618,6 +646,7 @@ static void handleApiStatus() {
     j = F("{\"state\":\"");
     j += baseState == RELAY ? "RELAY" : (baseState == SURVEY_IN ? "SURVEY_IN" : "ACQUIRING");
     j += F("\",\"uptime\":"); j += millis() / 1000;
+    j += F(",\"log\":\""); j += logLastSeq; j += '-'; j += logRevision; j += '"';
     j += F(",\"config\":{\"surveyTime\":"); j += SVIN_MIN_TIME_S;
     j += F(",\"surveyAcc\":"); j += String(surveyTargetMm / 1000.0f, 3);
     j += F(",\"surveyTargetMm\":"); j += surveyTargetMm;
@@ -741,7 +770,7 @@ static void handleApiStatus() {
     j += F(",\"flashSize\":"); j += ESP.getFlashChipSize();
     j += F(",\"psramSize\":"); j += ESP.getPsramSize();
     j += F(",\"tempC\":"); j += String(temperatureRead(), 0);
-    j += F(",\"resetReason\":\""); j += resetReasonName(); j += '"';
+    j += F(",\"resetReason\":\""); j += restartReasonName(restartReason()); j += '"';
     j += F(",\"firmwareSize\":"); j += firmwareSize;
     j += F(",\"firmwareSlot\":"); j += firmwareSlotSize;
     j += F(",\"wifiConnected\":"); j += WiFi.status() == WL_CONNECTED ? F("true") : F("false");
@@ -792,6 +821,14 @@ static void startNetworkServices() {
     webServer.on("/vendor/leaflet/images/marker-icon-2x.png", HTTP_GET, [] { sendEmbedded("image/png", marker2xPng_start, marker2xPng_end, false, true); });
     webServer.on("/vendor/leaflet/images/marker-shadow.png", HTTP_GET, [] { sendEmbedded("image/png", markerShadowPng_start, markerShadowPng_end, false, true); });
     webServer.on("/api/status", HTTP_GET, handleApiStatus);
+    webServer.on("/api/log", HTTP_GET, []() {
+        webServer.sendHeader(F("Cache-Control"), F("no-store"));
+        webServer.send(200, F("application/json"), eventLogJson());
+    });
+    webServer.on("/api/log/clear", HTTP_POST, []() {
+        clearEventLog();
+        webServer.send(204);
+    });
     webServer.on("/api/survey-target", HTTP_POST, []() {
         if (!webServer.hasArg("targetMm")) {
             webServer.send(400, F("text/plain"), F("Missing targetMm"));
@@ -806,6 +843,7 @@ static void startNetworkServices() {
         prefs.begin("rtk-base-t", false);
         prefs.putUInt("targetMm", surveyTargetMm);
         prefs.end();
+        logEvent(EV_TARGET_CHANGED, surveyTargetMm);
 
         // The F9P receives the accuracy threshold when Survey-In starts. If a
         // survey is already active, return to acquisition so the new value is
@@ -827,6 +865,7 @@ static void startNetworkServices() {
             return;
         }
         rebootRequested = true;
+        logEvent(EV_WEB_REBOOT);
         rebootAtMs = millis() + 500;
         webServer.sendHeader(F("Cache-Control"), F("no-store"));
         webServer.send(202, F("text/plain"), F("Reboot scheduled"));
@@ -836,12 +875,27 @@ static void startNetworkServices() {
 
     ArduinoOTA.setHostname(WIFI_HOSTNAME);
     ArduinoOTA.setPassword(OTA_PASSWORD);
-    ArduinoOTA.onStart([]() { Serial.println(F("[OTA] Update started; RTCM service paused")); });
-    ArduinoOTA.onEnd([]() { Serial.println(F("[OTA] Update complete")); });
-    ArduinoOTA.onError([](ota_error_t e) { Serial.printf("[OTA] Error %u\n", e); });
+    ArduinoOTA.onStart([]() { logEvent(EV_OTA_STARTED); Serial.println(F("[OTA] Update started; RTCM service paused")); });
+    ArduinoOTA.onEnd([]() { logEvent(EV_OTA_FINISHED); Serial.println(F("[OTA] Update complete")); });
+    ArduinoOTA.onError([](ota_error_t e) { logEvent(EV_OTA_FAILED, e); Serial.printf("[OTA] Error %u\n", e); });
     ArduinoOTA.begin();
     networkReady = true;
     Serial.printf("[WEB] http://%s.local  (%s)\n", WIFI_HOSTNAME, WiFi.localIP().toString().c_str());
+}
+
+enum WifiRecovery { WIFI_KEEP_RETRYING, WIFI_RESET_RADIO, WIFI_REBOOT };
+
+// Corrections do not need the router, so a reboot must never cost more than it
+// can gain. It is allowed only while relaying from a saved position (a restart
+// would otherwise throw away the survey) and only if Wi-Fi has worked since the
+// last start, which limits it to one reboot per router outage.
+static WifiRecovery nextWifiRecovery(uint32_t offlineMs, bool radioResetDone,
+                                     bool connectedSinceBoot, bool relayingSavedPosition) {
+    if (offlineMs >= WIFI_REBOOT_S * 1000UL && connectedSinceBoot && relayingSavedPosition)
+        return WIFI_REBOOT;
+    if (offlineMs >= WIFI_RADIO_RESET_S * 1000UL && !radioResetDone)
+        return WIFI_RESET_RADIO;
+    return WIFI_KEEP_RETRYING;
 }
 
 static void beginWifiAttempt() {
@@ -854,8 +908,31 @@ static void beginWifiAttempt() {
     Serial.println(F("[WiFi] Connecting in background"));
 }
 
+// ESP-NOW runs on the same radio, so it has to be stopped and started with it.
+// The 3DR link is not affected.
+static void resetWifiRadio() {
+    Serial.println(F("[WiFi] Still offline; restarting the radio"));
+    if (espNowReady) {
+        espNowReady = false;
+        esp_now_deinit();
+    }
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+    delay(100);
+    beginWifiAttempt();
+    beginEspNow();
+}
+
 static void serviceNetwork() {
+    static bool wifiOnlineLogged = false;
     if (WiFi.status() == WL_CONNECTED) {
+        lastWifiOnlineMs = millis();
+        wifiConnectedSinceBoot = true;
+        wifiRadioResetDone = false;
+        if (!wifiOnlineLogged) {
+            wifiOnlineLogged = true;
+            logEvent(EV_WIFI_CONNECTED, WiFi.RSSI());
+        }
 #ifdef RGB_LED_PIN
         if (!wifiWasConnected) {
             wifiWasConnected = true;
@@ -873,9 +950,34 @@ static void serviceNetwork() {
 #ifdef RGB_LED_PIN
     wifiWasConnected = false;
 #endif
+    if (wifiOnlineLogged && millis() - lastWifiOnlineMs >= WIFI_LOST_LOG_MS) {
+        wifiOnlineLogged = false;
+        logEvent(EV_WIFI_LOST);
+    }
     if (wifiAttempting && millis() - wifiAttemptStartedMs > WIFI_TIMEOUT_S * 1000UL) {
         wifiAttempting = false;
         Serial.println(F("[WiFi] Unavailable; RTK continues and Wi-Fi will retry"));
+    }
+    // An OTA upload runs inside ArduinoOTA.handle() above, so it cannot be
+    // interrupted from here.
+    if (!wifiAttempting) {
+        switch (nextWifiRecovery(millis() - lastWifiOnlineMs, wifiRadioResetDone,
+                                 wifiConnectedSinceBoot, baseState == RELAY && hasSavedPos)) {
+            case WIFI_REBOOT:
+                logEvent(EV_WIFI_REBOOT, (millis() - lastWifiOnlineMs) / 60000);
+                Serial.println(F("[WiFi] Still offline; rebooting the base"));
+                Serial.flush();
+                wifiRecoveryMarker = WIFI_RECOVERY_MAGIC;
+                ESP.restart();
+                break;
+            case WIFI_RESET_RADIO:
+                wifiRadioResetDone = true;
+                logEvent(EV_WIFI_RADIO_RESET, (millis() - lastWifiOnlineMs) / 60000);
+                resetWifiRadio();
+                return;
+            case WIFI_KEEP_RETRYING:
+                break;
+        }
     }
     if (!wifiAttempting && millis() - lastWifiAttemptMs > WIFI_RETRY_S * 1000UL)
         beginWifiAttempt();
@@ -883,6 +985,9 @@ static void serviceNetwork() {
 
 static void saveCompletedSurveyPosition() {
     if (!myGNSS.getHPPOSLLH()) {
+        static bool failureLogged = false;   // Retried every second
+        if (!failureLogged) logEvent(EV_SURVEY_NOT_SAVED);
+        failureLogged = true;
         Serial.println(F("[BASE] HPPOSLLH unavailable; refusing to save imprecise profile"));
         return;
     }
@@ -897,6 +1002,7 @@ static void saveCompletedSurveyPosition() {
     savedSurveyAccMm = (uint32_t)lroundf(svInAcc * 1000.0f);
     saveBaseProfile();
     baseState = RELAY;
+    logEvent(EV_SURVEY_FINISHED, savedSurveySec, savedSurveyAccMm);
     surveyCompletedMs = millis();
     Serial.printf("[BASE] Profile saved: %.9f, %.9f, ellipsoid %.4fm\n",
                   savedLat / 1e7 + savedLatHp / 1e9,
@@ -913,7 +1019,11 @@ void setup() {
 #endif
     delay(500);
     Serial.println(F("\n=== Headless RTK Base Station (3DR) ==="));
-    Serial.printf("[SYS] Last restart: %s\n", resetReasonName());
+    restartedForWifi = esp_reset_reason() == ESP_RST_SW && wifiRecoveryMarker == WIFI_RECOVERY_MAGIC;
+    wifiRecoveryMarker = 0;
+    Serial.printf("[SYS] Last restart: %s\n", restartReasonName(restartReason()));
+    loadEventLog();
+    logEvent(EV_STARTED, restartReason());
     firmwareSize = ESP.getSketchSize();
     firmwareSlotSize = ESP.getFreeSketchSpace();
 
@@ -928,6 +1038,8 @@ void setup() {
         bool configured = configureGNSS();
         Serial.printf("[GNSS] Connected; configuration %s\n", configured ? "OK" : "has warnings");
     } else {
+        gnssLostLogged = true;
+        logEvent(EV_GNSS_LOST);
         Serial.println(F("[GNSS] Not responding; background retry enabled"));
     }
     beginWifiAttempt();
@@ -954,6 +1066,8 @@ void loop() {
             gnssLastRetryDurationMs = millis() - retryStartedMs;
             if (connected) {
                 gnssReady = true;
+                gnssLostLogged = false;
+                logEvent(EV_GNSS_CONNECTED);
                 configureGNSS();
                 Serial.println(F("[GNSS] Reconnected"));
             }
@@ -980,13 +1094,39 @@ void loop() {
         if (myGNSS.getRFinformation(&reply)) {
             rfInfo = reply;
             rfInfoValid = true;
+            if (gnssLostLogged) {
+                gnssLostLogged = false;
+                logEvent(EV_GNSS_CONNECTED);
+            }
             lastRfReplyMs = millis();
         } else {
             rfFailures++;
         }
         lastRfPollMs = millis();
     }
-    if (rfInfoValid && millis() - lastRfReplyMs > RF_STALE_MS) rfInfoValid = false;
+    if (rfInfoValid && millis() - lastRfReplyMs > RF_STALE_MS) {
+        rfInfoValid = false;
+        gnssLostLogged = true;
+        logEvent(EV_GNSS_LOST);
+    }
+
+    // Log when corrections start and when they stop while they are expected.
+    enum RtcmFlow { RTCM_WAITING, RTCM_FLOWING, RTCM_STOPPED };
+    static RtcmFlow rtcmFlow = RTCM_WAITING;
+    static uint32_t rtcmExpectedSinceMs = 0;
+    if (baseState != RELAY) {
+        rtcmFlow = RTCM_WAITING;
+        rtcmExpectedSinceMs = millis();
+    } else {
+        uint32_t quietMs = millis() - (lastRtcmMs ? lastRtcmMs : rtcmExpectedSinceMs);
+        if (rtcmFlow != RTCM_FLOWING && lastRtcmMs && quietMs < 5000) {
+            rtcmFlow = RTCM_FLOWING;
+            logEvent(EV_RTCM_STARTED);
+        } else if (rtcmFlow != RTCM_STOPPED && quietMs >= RTCM_STOPPED_MS) {
+            rtcmFlow = RTCM_STOPPED;
+            logEvent(EV_RTCM_STOPPED);
+        }
+    }
 
     static uint32_t lastStatusMs = 0;
     static uint32_t previousFrames = 0;
@@ -1032,6 +1172,7 @@ void loop() {
                     svInAcc = 0;
                     svInValid = false;
                     baseState = SURVEY_IN;
+                    logEvent(EV_SURVEY_STARTED, surveyTargetMm);
                 } else {
                     gnssStableSec = 0;
                     Serial.println(F("[BASE] Failed to start Survey-In; retrying after stabilization"));
