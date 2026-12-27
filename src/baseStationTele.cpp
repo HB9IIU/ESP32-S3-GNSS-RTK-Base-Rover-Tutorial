@@ -674,11 +674,9 @@ static void handleApiStatus() {
 #define EMBEDDED_ASSET(name, path) \
     extern const uint8_t name##_start[] asm("_binary_" path "_start"); \
     extern const uint8_t name##_end[] asm("_binary_" path "_end")
-EMBEDDED_ASSET(baseHtml, "data_index_html");
-EMBEDDED_ASSET(highchartsJs, "data_vendor_highcharts_highcharts_js");
-EMBEDDED_ASSET(highchartsMoreJs, "data_vendor_highcharts_highcharts_more_js");
-EMBEDDED_ASSET(leafletJs, "data_vendor_leaflet_leaflet_js");
-EMBEDDED_ASSET(leafletCss, "data_vendor_leaflet_leaflet_css");
+EMBEDDED_ASSET(baseHtmlGz, "_pio_embed_index_html_gz");
+EMBEDDED_ASSET(leafletJsGz, "_pio_embed_leaflet_js_gz");
+EMBEDDED_ASSET(leafletCssGz, "_pio_embed_leaflet_css_gz");
 EMBEDDED_ASSET(layersPng, "data_vendor_leaflet_images_layers_png");
 EMBEDDED_ASSET(layers2xPng, "data_vendor_leaflet_images_layers_2x_png");
 EMBEDDED_ASSET(markerPng, "data_vendor_leaflet_images_marker_icon_png");
@@ -686,24 +684,27 @@ EMBEDDED_ASSET(marker2xPng, "data_vendor_leaflet_images_marker_icon_2x_png");
 EMBEDDED_ASSET(markerShadowPng, "data_vendor_leaflet_images_marker_shadow_png");
 #undef EMBEDDED_ASSET
 
-static void sendEmbedded(const char *contentType, const uint8_t *start, const uint8_t *end) {
-    webServer.sendHeader(F("Cache-Control"), F("no-cache"));
+static void sendEmbedded(const char *contentType, const uint8_t *start, const uint8_t *end,
+                         bool gzipped, bool cacheable) {
+    // Libraries rarely change, so browsers keep them. The page itself is always
+    // fetched again, so a firmware update shows up immediately.
+    webServer.sendHeader(F("Cache-Control"),
+                         cacheable ? F("public, max-age=31536000, immutable") : F("no-cache"));
+    if (gzipped) webServer.sendHeader(F("Content-Encoding"), F("gzip"));
     webServer.send_P(200, contentType, reinterpret_cast<const char *>(start), end - start);
 }
 
 static void startNetworkServices() {
     if (networkReady) return;
     MDNS.begin(WIFI_HOSTNAME);
-    webServer.on("/", HTTP_GET, [] { sendEmbedded("text/html; charset=utf-8", baseHtml_start, baseHtml_end); });
-    webServer.on("/vendor/highcharts/highcharts.js", HTTP_GET, [] { sendEmbedded("application/javascript", highchartsJs_start, highchartsJs_end); });
-    webServer.on("/vendor/highcharts/highcharts-more.js", HTTP_GET, [] { sendEmbedded("application/javascript", highchartsMoreJs_start, highchartsMoreJs_end); });
-    webServer.on("/vendor/leaflet/leaflet.js", HTTP_GET, [] { sendEmbedded("application/javascript", leafletJs_start, leafletJs_end); });
-    webServer.on("/vendor/leaflet/leaflet.css", HTTP_GET, [] { sendEmbedded("text/css", leafletCss_start, leafletCss_end); });
-    webServer.on("/vendor/leaflet/images/layers.png", HTTP_GET, [] { sendEmbedded("image/png", layersPng_start, layersPng_end); });
-    webServer.on("/vendor/leaflet/images/layers-2x.png", HTTP_GET, [] { sendEmbedded("image/png", layers2xPng_start, layers2xPng_end); });
-    webServer.on("/vendor/leaflet/images/marker-icon.png", HTTP_GET, [] { sendEmbedded("image/png", markerPng_start, markerPng_end); });
-    webServer.on("/vendor/leaflet/images/marker-icon-2x.png", HTTP_GET, [] { sendEmbedded("image/png", marker2xPng_start, marker2xPng_end); });
-    webServer.on("/vendor/leaflet/images/marker-shadow.png", HTTP_GET, [] { sendEmbedded("image/png", markerShadowPng_start, markerShadowPng_end); });
+    webServer.on("/", HTTP_GET, [] { sendEmbedded("text/html; charset=utf-8", baseHtmlGz_start, baseHtmlGz_end, true, false); });
+    webServer.on("/vendor/leaflet/leaflet.js", HTTP_GET, [] { sendEmbedded("application/javascript", leafletJsGz_start, leafletJsGz_end, true, true); });
+    webServer.on("/vendor/leaflet/leaflet.css", HTTP_GET, [] { sendEmbedded("text/css", leafletCssGz_start, leafletCssGz_end, true, true); });
+    webServer.on("/vendor/leaflet/images/layers.png", HTTP_GET, [] { sendEmbedded("image/png", layersPng_start, layersPng_end, false, true); });
+    webServer.on("/vendor/leaflet/images/layers-2x.png", HTTP_GET, [] { sendEmbedded("image/png", layers2xPng_start, layers2xPng_end, false, true); });
+    webServer.on("/vendor/leaflet/images/marker-icon.png", HTTP_GET, [] { sendEmbedded("image/png", markerPng_start, markerPng_end, false, true); });
+    webServer.on("/vendor/leaflet/images/marker-icon-2x.png", HTTP_GET, [] { sendEmbedded("image/png", marker2xPng_start, marker2xPng_end, false, true); });
+    webServer.on("/vendor/leaflet/images/marker-shadow.png", HTTP_GET, [] { sendEmbedded("image/png", markerShadowPng_start, markerShadowPng_end, false, true); });
     webServer.on("/api/status", HTTP_GET, handleApiStatus);
     webServer.on("/api/survey-target", HTTP_POST, []() {
         if (!webServer.hasArg("targetMm")) {

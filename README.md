@@ -184,8 +184,8 @@ pio run -e rover -t uploadfs
 pio device monitor -b 115200
 ```
 
-The base dashboard and its local JavaScript and CSS assets are embedded in the
-base firmware. Rebuild and upload the base firmware after editing them; no base
+The base dashboard and its map library are compressed and embedded in the base
+firmware by `scripts/embed_base_assets.py`, which runs before each build. Rebuild and upload the base firmware after editing them; no base
 filesystem upload is needed. The rover uses LittleFS, so repeat its `uploadfs`
 step when the rover dashboard or its local assets change.
 
@@ -256,8 +256,9 @@ The rover dashboard provides:
 - Waypoints
 - GPX and CSV export
 
-Leaflet and Highcharts are stored locally in `data/vendor`. They are embedded in
-the base firmware and uploaded to LittleFS for the rover. Map tiles still require
+Leaflet and Highcharts are stored locally in `data/vendor`. The base firmware
+embeds only Leaflet and draws its own charts; the rover uses both from LittleFS.
+Map tiles still require
 an internet connection.
 
 ## RTCM messages
